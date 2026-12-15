@@ -8,3 +8,8 @@ export function isSupabaseProjectRestricted(error) {
     return status === 402
         || /service for this project is restricted|exceed(?:ed)?_(?:db_size|egress|storage_size)_quota/i.test(description);
 }
+
+export function isSupabaseAuthUnavailable(error) {
+    const status = Number(error?.status || error?.statusCode || 0);
+    return error?.name === 'AuthRetryableFetchError' || status === 408 || status >= 500;
+}

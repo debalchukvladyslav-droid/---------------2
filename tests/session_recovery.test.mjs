@@ -3,11 +3,52 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
 import { loadBootProfile } from '../js/boot_profile.js';
+import { isSupabaseAuthUnavailable, isSupabaseProjectRestricted, SUPABASE_RESTRICTED_MESSAGE } from '../js/supabase_errors.js';
 
 const profile = { nick: 'test', role: 'trader', settings: { account_approved: true } };
 const expired = { message: 'JWT expired', code: 'PGRST301' };
 const refreshed = { data: { session: { user: { id: 'owner' }, access_token: 'fresh' } } };
 const defaults = { readCached: async () => null, cache: async () => {} };
+
+test('startup keeps the route on an auth outage and boots after the session refreshes', async () => {
+    const main = await readFile(new URL('../js/main.js', import.meta.url), 'utf8');
+    const startup = main.slice(main.indexOf('async function restoreInitialSession()'),
+        main.indexOf('supabase.auth.onAuthStateChange(createDeferredAuthHandler'))
+        .replace('void restoreInitialSession();', '');
+
+    for (const error of [
+        { name: 'AuthRetryableFetchError', status: 0, message: 'Failed to fetch' },
+        { status: 522 },
+        { code: 'refresh_token_not_found', status: 400 },
+    ]) {
+        const actions = [];
+        const context = vm.createContext({
+            console: { error() {}, log() {} },
+            supabase: { auth: { getSession: async () => ({ data: { session: null }, error }) } },
+            authSessionRetryToast: null,
+            _appInitialized: false,
+            state: { myUserId: null },
+            showAuthSpinner() {},
+            hideAuthSpinner() {},
+            isPasswordRecoveryUrl: () => false,
+            isSupabaseAuthUnavailable,
+            isSupabaseProjectRestricted,
+            SUPABASE_RESTRICTED_MESSAGE,
+            showBootRetry: () => { actions.push('retry'); return {}; },
+            showLoginScreen: () => actions.push('login'),
+            bootApp: user => { actions.push(user.id); context._appInitialized = true; context.authSessionRetryToast = null; },
+            shouldRestartForAccountSwitch: () => false,
+        });
+        vm.runInContext(startup, context);
+
+        await context.restoreInitialSession();
+        const session = { user: { id: 'owner' } };
+        await context.handleAuthStateChange('TOKEN_REFRESHED', session);
+        await context.handleAuthStateChange('TOKEN_REFRESHED', session);
+
+        assert.deepEqual(actions, error.status === 400 ? ['login'] : ['retry', 'owner']);
+    }
+});
 
 test('boot refreshes an expired JWT and retries the profile read once', async () => {
     let reads = 0;

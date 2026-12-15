@@ -2,7 +2,7 @@
 
 // 1. ІМПОРТИ
 import { supabase } from './supabase.js';
-import { isSupabaseProjectRestricted, SUPABASE_RESTRICTED_MESSAGE } from './supabase_errors.js';
+import { isSupabaseAuthUnavailable, isSupabaseProjectRestricted, SUPABASE_RESTRICTED_MESSAGE } from './supabase_errors.js';
 import { loadBootProfile, isExpiredSessionError } from './boot_profile.js';
 import { createDeferredAuthHandler, shouldRestartForAccountSwitch } from './auth_event_dispatch.js';
 import { cacheValue, readCachedValue } from './local_data_store.js';
@@ -1539,6 +1539,13 @@ let _appInitialized = false;
 
 // ─── TIMEOUT (10 s) ──────────────────────────────────────────────────────────
 let _initTimeoutId = null;
+let authSessionRetryToast = null;
+
+function clearAuthSessionRetry() {
+    authSessionRetryToast?.remove();
+    authSessionRetryToast = null;
+}
+
 function withBootDeadline(operation, label, timeoutMs = 10000) {
     let timeoutId;
     const deadline = new Promise((_, reject) => {
@@ -1565,6 +1572,7 @@ function showBootRetry(message = 'Не вдалося завершити зап�
     toast.appendChild(button);
     toast.style.opacity = '1';
     toast.style.display = 'block';
+    return toast;
 }
 
 function startInitTimeout() {
@@ -1605,6 +1613,7 @@ function hideAuthSpinner() {
 // ─── ЯДРО ІНІЦІАЛІЗАЦІЇ ───────────────────────────────────────────────────────
 async function bootApp(user) {
     if (_appInitialized) return;
+    clearAuthSessionRetry();
     _appInitialized = true;
     startInitTimeout();
     resetRuntimeDataForAccountSwitch();
@@ -1808,6 +1817,7 @@ async function reloadIfSignedInAccountChanged(expectedUserId) {
 }
 
 function showLoginScreen() {
+    clearAuthSessionRetry();
     _appInitialized = false;
     stopManualSyncScheduler();
     resetOnboardingRuntime();
@@ -1841,12 +1851,9 @@ window.clearAuthCache = async function() {
     location.reload();
 };
 
-// ─── КРОК 1: getSession() — синхронна перевірка кешованої сесії ──────────────
-// Supabase зберігає токен у localStorage. getSession() читає його одразу,
-// без мережевого запиту — тому додаток не зависає при перезавантаженні.
-showAuthSpinner();
-
-(async () => {
+// getSession() can contact Supabase to refresh an expired local session.
+async function restoreInitialSession() {
+    showAuthSpinner();
     try {
         const isRecovery = isPasswordRecoveryUrl();
         const { data: { session }, error } = await supabase.auth.getSession();
@@ -1863,15 +1870,22 @@ showAuthSpinner();
         }
     } catch (e) {
         console.error('[AUTH] getSession error:', e);
-        showLoginScreen();
+        if (isSupabaseProjectRestricted(e)) {
+            authSessionRetryToast = showBootRetry(SUPABASE_RESTRICTED_MESSAGE);
+        } else if (isSupabaseAuthUnavailable(e)) {
+            authSessionRetryToast = showBootRetry('Не вдалося з’єднатися із сервісом входу. Зачекайте трохи й повторіть запуск.');
+        } else {
+            showLoginScreen();
+        }
     } finally {
         hideAuthSpinner();
     }
-})();
+}
+
+void restoreInitialSession();
 
 // ─── КРОК 2: onAuthStateChange — реагуємо на вхід/вихід після старту ─────────
 // Не дублюємо bootApp якщо вже ініціалізовано через getSession.
-// Обробляємо тільки SIGNED_IN (новий логін) та SIGNED_OUT (логаут).
 async function handleAuthStateChange(event, session) {
     if (event === 'PASSWORD_RECOVERY') {
         console.log('[AUTH] onAuthStateChange: PASSWORD_RECOVERY');
@@ -1883,9 +1897,11 @@ async function handleAuthStateChange(event, session) {
         }
         return;
     }
-    if (event === 'SIGNED_IN' && session?.user && !_appInitialized) {
-        console.log('[AUTH] onAuthStateChange: SIGNED_IN');
+    const recoveredSession = event === 'TOKEN_REFRESHED' && authSessionRetryToast;
+    if ((event === 'SIGNED_IN' || recoveredSession) && session?.user && !_appInitialized) {
+        console.log(`[AUTH] onAuthStateChange: ${event}`);
         await bootApp(session.user);
+        if (recoveredSession && isPasswordRecoveryUrl()) showPasswordRecoveryForm();
     } else if (shouldRestartForAccountSwitch(session?.user?.id, state.myUserId)) {
         console.log('[AUTH] signed in as a different account, reloading');
         window.location.reload();
