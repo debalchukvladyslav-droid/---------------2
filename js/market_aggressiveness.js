@@ -1,3 +1,4 @@
+import { resourcePolicy } from './resource_policy.js';
 import { fetchWithSession } from './authenticated_fetch.js';
 import { formatSessionDate, needlePoint, nextScoreRefreshDelay } from '../lib/aggressiveness_core.js';
 
@@ -37,7 +38,7 @@ function readCache() {
 
 function writeCache(payload) {
     try {
-        localStorage.setItem(CACHE_KEY, JSON.stringify(payload));
+        localStorage.setItem(CACHE_KEY, JSON.stringify({ ...payload, cachedAt: Date.now() }));
     } catch {
         /* private mode */
     }
@@ -440,6 +441,7 @@ export function flipMarketGauge() {
     const flipped = shell.classList.toggle('is-flipped');
     shell.dataset.gaugeFace = flipped ? 'aggressiveness' : 'sentiment';
     rememberGaugeFace(flipped);
+    if (flipped) void renderMarketAggressiveness();
     if (!flipped) closeAggressivenessInfo();
     const flip = shell.querySelector('.market-gauge-flip');
     if (flip) flip.setAttribute('aria-label', flipped ? 'Перемкнути на настрій ринку' : 'Перемкнути на індикатор агресивності');
@@ -496,7 +498,17 @@ export async function renderMarketAggressiveness(options = {}) {
     if (!face) return;
     applyStoredGaugeFace();
     const force = Boolean(options.force);
-    if (!pendingRequest || force) pendingRequest = fetchAggressiveness(force);
+    const policy = resourcePolicy();
+    if (!force) {
+        const cached = readCache();
+        if (cached && Date.now() - cached.cachedAt < policy.market * 60_000) {
+            renderPayload(cached);
+            armPoll();
+            return;
+        }
+        if (policy.paused || (policy.mode === 'economy' && readStoredFace() !== 'aggressiveness')) return;
+    }
+    if (!pendingRequest) pendingRequest = fetchAggressiveness(force);
     const request = pendingRequest;
     try {
         const payload = await request;
@@ -531,7 +543,7 @@ export async function renderMarketAggressiveness(options = {}) {
 
 function scheduleRefill(payload) {
     const missing = payload?.missing?.length || payload?.providerMissing?.length;
-    if (!missing || refillAttempts >= 2) return;
+    if (resourcePolicy().mode !== 'max' || !missing || refillAttempts >= 2) return;
     refillAttempts += 1;
     clearTimeout(refillTimer);
     refillTimer = setTimeout(() => {
@@ -542,6 +554,7 @@ function scheduleRefill(payload) {
 
 function armPoll() {
     clearTimeout(pollTimer);
+    if (resourcePolicy().mode !== 'max') return;
     const delay = nextScoreRefreshDelay(new Date());
     if (delay == null) return;
     const jitter = Math.floor(Math.random() * 15000);

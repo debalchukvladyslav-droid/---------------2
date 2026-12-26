@@ -15,6 +15,20 @@ import { createDeferredAuthHandler } from '../js/auth_event_dispatch.js';
 Object.assign(globalThis, { indexedDB, IDBKeyRange });
 test.after(() => store.closeLocalDataStore());
 
+test('boot profile fields cannot evict normalized screenshot settings or replace pending edits', async () => {
+    const user = 'merge-partial-profile';
+    await store.saveSyncMetadata(user, { epoch: 1, cursor: 0 });
+    const initial = { theme: 'light', tickers: { abc: 'AAPL' }, screenMeta: { abc: { driveId: '123' } } };
+    await store.cacheValue(user, 'settings', initial, { version: 7 });
+    await store.cacheValue(user, 'settings', { theme: 'dark' }, { mergeProfile: true });
+    const merged = await store.readCachedValue(user, 'settings');
+    assert.deepEqual(merged.value, { ...initial, theme: 'dark' });
+    assert.equal(merged.version, 7);
+    await store.commitLocalChanges(user, [{ domain: 'settings', entityId: user, value: initial }]);
+    await store.cacheValue(user, 'settings', { theme: 'other' }, { mergeProfile: true });
+    assert.deepEqual((await store.readCachedValue(user, 'settings')).value, initial);
+});
+
 test('auth events defer Supabase work until the auth callback releases its lock', async () => {
     const scheduled = [];
     const calls = [];

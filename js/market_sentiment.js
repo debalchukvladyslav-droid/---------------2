@@ -1,7 +1,8 @@
+import { resourcePolicy } from './resource_policy.js';
 import { fetchWithSession } from './authenticated_fetch.js';
 import { applyStoredGaugeFace } from './market_aggressiveness.js';
 
-const CACHE_TTL_MS = 10 * 60 * 1000;
+const sentimentInterval = () => resourcePolicy().market * 60_000;
 const CACHE_KEY = 'pj:market-sentiment:fear-greed:v1';
 const PROXY_FALLBACK = 'https://traderjournal-six.vercel.app/api/fear-greed';
 const CNN_FEAR_GREED_PAGE = 'https://www.cnn.com/markets/fear-and-greed';
@@ -15,8 +16,8 @@ function loadPersistentCache() {
         if (!raw) return null;
         const payload = JSON.parse(raw);
         if (!payload || typeof payload !== 'object') return null;
-        if (Date.now() - Number(payload.cachedAt || 0) > CACHE_TTL_MS) return null;
-        return payload.data || null;
+        if (Date.now() - Number(payload.cachedAt || 0) > sentimentInterval()) return null;
+        return payload.data ? { ...payload.data, cachedAt: payload.cachedAt } : null;
     } catch {
         return null;
     }
@@ -34,14 +35,14 @@ function savePersistentCache(payload) {
 }
 
 async function fetchMarketSentiment(force = false) {
-    if (!force && memoryCache.payload && Date.now() - memoryCache.ts < CACHE_TTL_MS) {
+    if (!force && memoryCache.payload && Date.now() - memoryCache.ts < sentimentInterval()) {
         return memoryCache.payload;
     }
 
     if (!force) {
         const cached = loadPersistentCache();
         if (cached) {
-            memoryCache = { ts: Date.now(), payload: cached };
+            memoryCache = { ts: cached.cachedAt, payload: cached };
             return cached;
         }
     }

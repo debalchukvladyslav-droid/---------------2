@@ -1,7 +1,8 @@
 import { supabase } from './supabase.js';
 import { createDataSyncEngine } from './data_sync_engine.js';
 import { cacheValue, publishSyncState, readSyncMetadata, saveSyncMetadata } from './local_data_store.js';
-import { mergeTradeRows, syncError } from './data_sync_core.js';
+import { syncError } from './data_sync_core.js';
+import { loadJournalSnapshot } from './data_sync_snapshot.js';
 
 let handlers = {};
 let activeUserId = null;
@@ -24,42 +25,18 @@ async function rpc(name, parameters) {
 
 const transport = {
     metadata: userId => rpc('get_data_sync_state', { p_user_id: userId }),
+    async initialMetadata(userId) {
+        // Share the first settings read with boot. Always obtain fresh metadata
+        // for a restore, epoch change or resumed snapshot after a long delay.
+        const data = await ensureDataSyncMetadata(userId);
+        const age = Date.now() - data.fetchedAt;
+        if (data.initialized === false && data.settings && age >= 0 && age < 60000) return data;
+        return transport.metadata(userId);
+    },
     pull: (userId, cursor) => rpc('pull_data_changes', { p_user_id: userId, p_cursor: cursor, p_limit: 40 }),
     apply: (_userId, operations, atomic) => rpc('apply_data_operations', { p_operations: operations, p_atomic: atomic }),
     resolveConflict: (_userId, conflictId, resolution) => rpc('resolve_data_conflict', { p_conflict_id: conflictId, p_resolution: resolution }),
-    async snapshot(userId) {
-        const rows = [];
-        let after = null;
-        for (;;) {
-            const controller = new AbortController();
-            const timeout = setTimeout(() => controller.abort(), 25000);
-            try {
-                let query = supabase.from('journal_days').select('*').eq('user_id', userId).order('trade_date', { ascending: true }).limit(40);
-                if (after) query = query.gt('trade_date', after);
-                const { data, error } = await query.abortSignal(controller.signal);
-                if (abortedRequest(error)) throw syncError('Запит до бази перервано. Його буде повторено.', 'ABORT');
-                if (error) throw error;
-                rows.push(...(data || []));
-                if (!data?.length || data.length < 40) break;
-                const next = data.at(-1).trade_date;
-                if (next === after) throw syncError('Не вдалося завантажити повний журнал.', 'INVALID_SYNC_RESPONSE');
-                after = next;
-            } finally { clearTimeout(timeout); }
-        }
-        const tradeController = new AbortController();
-        const tradeTimeout = setTimeout(() => tradeController.abort(), 25000);
-        try {
-            const { data, error } = await supabase.from('trades')
-                .select('id, trade_date, version, payload, deleted_at')
-                .eq('user_id', userId)
-                .is('deleted_at', null)
-                .order('trade_date', { ascending: true })
-                .limit(5000)
-                .abortSignal(tradeController.signal);
-            if (error) return rows;
-            return mergeTradeRows(rows, data || []);
-        } finally { clearTimeout(tradeTimeout); }
-    },
+    snapshot: userId => loadJournalSnapshot(supabase, userId),
 };
 
 const channel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('strum-data-sync-v2') : null;
@@ -93,7 +70,7 @@ export async function ensureDataSyncMetadata(userId) {
             const data = await transport.metadata(userId);
             if (data.epoch == null) throw syncError('Спочатку оновіть схему надійного збереження бази.', 'SYNC_SCHEMA_REQUIRED');
             await cacheValue(userId, 'settings', data.settings || {}, { version: data.settingsVersion });
-            return saveSyncMetadata(userId, { ...data, initialized: false });
+            return saveSyncMetadata(userId, { ...data, initialized: false, fetchedAt: Date.now() });
         })().finally(() => metadataRequests.delete(userId)));
     }
     return metadataRequests.get(userId);

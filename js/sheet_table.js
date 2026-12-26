@@ -5,6 +5,7 @@
 // активну дату для всіх нижніх рядків; у колонці «Тікер» непорожня клітинка (напр. B8 = USEG)
 // означає угоду: читаємо весь рядок 8 і пишемо в журнал.
 
+import { resourcePolicy } from './resource_policy.js';
 import { showToast } from './utils.js';
 import { state } from './state.js';
 import { supabase } from './supabase.js';
@@ -125,7 +126,7 @@ const SHEET_MAPPING_SELECT_MAX_COLS = 80;
 
 let _sheetSyncInProgress = false;
 let _lastFullMainSheetSyncAt = 0;
-const MAIN_SHEET_FULL_SYNC_COOLDOWN_MS = 15 * 60 * 1000;
+const sheetSyncInterval = () => resourcePolicy().sheets * 60_000;
 
 function userScopedStorageKey(key) {
     return state.myUserId ? `${key}:${state.myUserId}` : key;
@@ -1969,8 +1970,8 @@ export async function refreshSheetMatchesAfterTradesImport(options = {}) {
     const latestFullSyncAt = Math.max(_lastFullMainSheetSyncAt, persistedFullSyncAt);
 
     const fullSyncCoolingDown = !forceFresh
-        && latestFullSyncAt > 0
-        && Date.now() - latestFullSyncAt < MAIN_SHEET_FULL_SYNC_COOLDOWN_MS;
+        && (resourcePolicy().paused || (latestFullSyncAt > 0
+            && Date.now() - latestFullSyncAt < sheetSyncInterval()));
 
     if (cfg?.smartColumns && !validateSheetMappingConfig(cfg).length && !fullSyncCoolingDown) {
         try {

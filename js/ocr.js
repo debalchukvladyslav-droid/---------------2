@@ -1,6 +1,6 @@
 // === js/ocr.js ===
 import { state } from './state.js';
-import { saveToLocal } from './storage.js';
+import { saveSettings, saveToLocal } from './storage.js';
 import { getImgUrl, getStorageUrl } from './gallery.js';
 import { createTickerOCRWorker } from './ocr_worker.js';
 import { isOCRSourceUsable } from './ocr_source_guard.js';
@@ -784,7 +784,7 @@ async function performOCR(encodedPath, force = false) {
     if (trustedTags.length === 1) {
         console.log('[OCR] resolved from manual tag:', trustedTags[0]);
         state.appData.tickers[safePath] = trustedTags[0];
-        void saveToLocal().catch(error => console.warn('[OCR] ticker save failed:', error));
+        if (existing !== trustedTags[0]) await saveSettings();
         updateBadgeUI(encodedPath, false);
         return finishOCRLog(trustedTags[0]);
     }
@@ -946,8 +946,11 @@ async function performOCR(encodedPath, force = false) {
             updateBadgeUI(encodedPath, false);
             return finishOCRLog();
         }
-        state.appData.tickers[safePath] = ticker;
-        await saveToLocal();
+        if (ticker === '???' && !force) unavailableOCRSources.add(safePath);
+        if (ticker !== existing && (ticker !== '???' || force)) {
+            state.appData.tickers[safePath] = ticker;
+            await saveSettings();
+        }
         updateBadgeUI(encodedPath, false);
         return finishOCRLog(ticker);
     } catch (e) {
@@ -966,6 +969,12 @@ async function processOCRQueue() {
         while (ocrQueue.length) {
             const job = ocrQueue.shift();
             if (!job) continue;
+            if (job.appData !== state.appData || job.owner !== state.myUserId
+                || (job.background && !job.force && (document.hidden || !document.getElementById('view-screens')?.classList.contains('active')))) {
+                ocrQueuedByPath.delete(job.safePath);
+                job.resolve();
+                continue;
+            }
             if (!job.force && hasValidSavedTicker(job.safePath)) {
                 updateBadgeUI(job.encodedPath, false);
                 ocrQueuedByPath.delete(job.safePath);
@@ -993,6 +1002,7 @@ export function enqueueOCR(encodedPath, options = {}) {
     if (!safePath) return Promise.resolve();
     const force = !!options.force;
     const background = !!options.background;
+    if (!force && background && (unavailableOCRSources.has(safePath) || state.CURRENT_VIEWED_USER !== state.USER_DOC_NAME)) return Promise.resolve();
     const priority = options.priority || (force ? 'manual' : 'normal');
 
     if (!force && hasValidSavedTicker(safePath)) {
@@ -1020,6 +1030,7 @@ export function enqueueOCR(encodedPath, options = {}) {
     const job = {
         encodedPath: encodeURIComponent(safePath),
         safePath,
+        appData: state.appData, owner: state.myUserId,
         force,
         background,
         priority,

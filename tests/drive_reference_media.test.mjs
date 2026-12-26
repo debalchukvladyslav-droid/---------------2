@@ -29,3 +29,21 @@ test('authorized Drive media is streamed directly from Google without a Storage 
     assert.equal(calls.length, 2);
     assert.ok(calls.every(url => url.startsWith('https://www.googleapis.com/')));
 });
+
+test('private preview uses the approved Google host and never sends credentials elsewhere', async () => {
+    for (const thumbnailLink of ['https://lh3.googleusercontent.com/preview','https://lh3.googleusercontent.com.example.org/preview']) {
+        const calls = [];
+        const result = await driveScreenshotResponse(row, {
+            preview: true, rest: async () => [{resource_id:'allowed'}], getToken: async () => 'fixture',
+            fetcher: async (url, options) => {
+                calls.push(url);
+                if (calls.length === 1) return Response.json({parents:['allowed'],mimeType:'image/png',thumbnailLink});
+                if (url === thumbnailLink) assert.equal(options.redirect, 'error');
+                return new Response('data', {headers:{'Content-Type':'image/jpeg'}});
+            },
+        });
+        assert.equal(calls.length,2);
+        assert.ok(calls.every(url => !url.includes('example.org')));
+        assert.equal(result.metadata.mimeType, thumbnailLink.includes('example.org') ? 'image/png' : 'image/jpeg');
+    }
+});

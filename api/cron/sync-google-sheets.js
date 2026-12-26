@@ -1,3 +1,4 @@
+import { sheetConnection } from '../../lib/sheet_schedule.js';
 import { runGoogleSheetSync, supabaseRest } from '../../lib/google_sheet_sync.js';
 import { processSourceJobs } from '../../lib/source_worker.js';
 
@@ -116,7 +117,7 @@ export default async function handler(req, res) {
             return sendJson(res, archive.ok ? 200 : 502, { task: 'shs-archive', ...archive });
         }
         if (String(req.query?.task || '') === 'source-sync') {
-            const results = await processSourceJobs({ maxJobs: 8, maxDurationMs: 270_000 });
+            const results = await processSourceJobs({ maxJobs: 24, maxDurationMs: 270_000 });
             return sendJson(res, 200, {
                 ok: results.every(result => result.ok !== false),
                 task: 'source-sync',
@@ -149,9 +150,13 @@ export default async function handler(req, res) {
             return sendJson(res, 200, { ok: true, task: 'ai-learning', aiLearning });
         }
 
-        const configs = await supabaseRest(
-            'google_sheet_sync_configs?enabled=eq.true&select=*&order=updated_at.asc',
-        );
+        // The durable queue owns verified sources, including paused jobs.
+        // The legacy timer is only for configs not yet transferred to that queue.
+        const [legacy, managed] = await Promise.all([
+            supabaseRest('google_sheet_sync_configs?enabled=eq.true&select=*&order=updated_at.asc'),
+            supabaseRest('integration_connections?kind=eq.sheets&select=kind,user_id,resource_id,scope'),
+        ]);
+        const configs = (legacy || []).filter(config => !sheetConnection(config, managed || []));
         const results = [];
 
         for (const config of configs || []) {

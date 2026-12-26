@@ -20,6 +20,28 @@ Generated accounts:
 
 Passwords are read only from `.env.test.local` and must never be committed or pasted into chat.
 
+## Opt-in verification against an approved QA account
+
+`scripts/verify-journal-live.mjs` can verify an existing isolated account whose
+nickname is `qa_journal_YYYYMMDD`. Creating such an account in production requires
+the user's explicit instruction; this exception does not authorize running the
+staging seed against production. Credentials stay in an ignored `.recovery/*.json`
+fixture and must never be printed or committed.
+
+Run without `--write-test-day` for login and read-only checks. With the flag, it
+checks local queue reopening, offline/reconnect, independent session reads,
+duplicate delivery and concurrent edits. It only writes the approved account's
+demo day `2099-11-11` and refuses an account containing unrelated journal data.
+It never deletes records or restores account history.
+
+```powershell
+node scripts/verify-journal-live.mjs --fixture=.recovery/approved-qa-account.json --write-test-day
+```
+
+The report is `.recovery/journal-live-result.json`. The API is real; the local
+IndexedDB adapter runs in Node. This check does not replace signed-in browser,
+service-worker or visual testing.
+
 ## Critical product flows
 
 1. Sign in as trader and open dashboard, calendar and daily form.

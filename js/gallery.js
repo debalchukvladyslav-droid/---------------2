@@ -1,4 +1,5 @@
 // === js/gallery.js ===
+import { resourcePolicy } from './resource_policy.js';
 import { state, SCREEN_CATS } from './state.js';
 import { saveJournalData, markJournalDayDirty, saveSettings, flushPendingDataSync, syncDataNow } from './storage.js';
 import { showToast } from './utils.js';
@@ -13,10 +14,9 @@ import { supabase } from './supabase.js';
 
 let zoomSources = [];
 let zoomIndex = -1;
-let storageRepairPromise = null;
-let storageRepairLastRun = 0;
-const STORAGE_REPAIR_COOLDOWN_MS = 10 * 60 * 1000;
-const storageRepairAttempts = new Map();
+let zoomGeneration = 0;
+let assignedRenderId = 0;
+let assignedObserver = null;
 const missingStorageUrls = new Map();
 const storageUrlRequests = new Map();
 const MISSING_STORAGE_URL_TTL_MS = 24 * 60 * 60 * 1000;
@@ -48,27 +48,8 @@ function isBrokenSupabaseObjectUrl(value = '') {
     }
 }
 
-async function tryRepairMissingStoragePath(path) {
-    if (!isManagedStoragePath(path) || typeof window.syncDriveScreenshots !== 'function') return;
-    const now = Date.now();
-    const lastPathAttempt = storageRepairAttempts.get(path) || 0;
-    if (now - lastPathAttempt < STORAGE_REPAIR_COOLDOWN_MS) {
-        if (storageRepairPromise) await storageRepairPromise;
-        return;
-    }
-    storageRepairAttempts.set(path, now);
-    if (now - storageRepairLastRun < 30_000) {
-        if (storageRepairPromise) await storageRepairPromise;
-        return;
-    }
-    storageRepairLastRun = now;
-    storageRepairPromise = Promise.resolve(window.syncDriveScreenshots(true))
-        .catch(error => console.warn('[Storage] repair sync failed', error?.message || String(error)))
-        .finally(() => { storageRepairPromise = null; });
-    await storageRepairPromise;
-}
-
 export function openZoom(src) {
+    zoomGeneration++;
     if (!src) {
         showToast('Скріншот ще не доступний у storage. Запустіть синхронізацію Drive або спробуйте ще раз.');
         return;
@@ -91,6 +72,8 @@ export function closeZoom(e) {
 }
 
 function closeZoomPreview() {
+    zoomGeneration++;
+    zoomSources = [];
     const preview = document.getElementById('image-preview');
     if (preview) preview.style.display = 'none';
 }
@@ -116,10 +99,15 @@ export function openZoomGallery(src, sources = []) {
     openZoom(src);
 }
 
-export function zoomStep(direction) {
+export async function zoomStep(direction) {
     if (!zoomSources.length) return;
     zoomIndex = (zoomIndex + direction + zoomSources.length) % zoomSources.length;
-    const src = zoomSources[zoomIndex];
+    const generation = ++zoomGeneration;
+    const source = zoomSources[zoomIndex];
+    const src = typeof source === 'function' ? await source() : source;
+    if (generation !== zoomGeneration) return;
+    if (!src) { showToast('Скріншот недоступний'); return; }
+    zoomSources[zoomIndex] = src;
     state.currentZoomedSrc = src;
     const img = document.querySelector('#image-preview img');
     if (img) img.src = src;
@@ -202,7 +190,16 @@ function _clearMissingStorage(path) {
     try { localStorage.removeItem(MISSING_STORAGE_CACHE_PREFIX + path); } catch (_) {}
 }
 
-export async function getStorageUrl(pathOrUrl) {
+async function zoomOriginal(path, files = [path]) {
+    const version = ++zoomGeneration;
+    const owner = state.myUserId;
+    const profile = state.CURRENT_VIEWED_USER;
+    const src = await getStorageUrl(path);
+    if (version !== zoomGeneration || owner !== state.myUserId || profile !== state.CURRENT_VIEWED_USER) return;
+    openZoomGallery(src, files.map(file => file === path ? src : () => getStorageUrl(file)));
+}
+
+export async function getStorageUrl(pathOrUrl, preview = false) {
     if (!pathOrUrl) return '';
     let storagePath = pathOrUrl;
     if (pathOrUrl.startsWith('http') && !pathOrUrl.includes('firebasestorage')) {
@@ -224,22 +221,20 @@ export async function getStorageUrl(pathOrUrl) {
     if (meta?.remoteOnly || (meta?.source === 'drive' && meta?.driveId) || /\/drive\/[A-Za-z0-9_-]+\//.test(storagePath)) {
         // Drive URLs are private blob URLs keyed by source revision. The legacy
         // signed-URL cache must not keep serving an earlier Supabase copy.
-        return getSupabaseStorageUrl(storagePath).catch(() => '');
+        return getSupabaseStorageUrl(storagePath, undefined, preview).catch(() => '');
     }
     const cached = _getCachedUrl(storagePath);
     if (cached) return cached;
+    if (navigator.onLine === false) return '';
     const missingAt = _getMissingStorageAt(storagePath);
     if (Date.now() - missingAt < MISSING_STORAGE_URL_TTL_MS) return '';
     if (storageUrlRequests.has(storagePath)) return storageUrlRequests.get(storagePath);
 
     const request = (async () => {
         try {
-            let url = await getSupabaseStorageUrl(storagePath);
-            if (!url && isManagedStoragePath(storagePath)) {
-                console.warn('[Storage] signed URL missing, trying repair sync:', storagePath);
-                await tryRepairMissingStoragePath(storagePath);
-                url = await getSupabaseStorageUrl(storagePath);
-            }
+            // Drive references were handled above. Retrying the same legacy
+            // buckets immediately cannot restore a missing object.
+            const url = await getSupabaseStorageUrl(storagePath);
             if (!url) {
                 _setMissingStorage(storagePath);
                 return '';
@@ -249,7 +244,6 @@ export async function getStorageUrl(pathOrUrl) {
             return url;
         } catch(e) {
             console.warn('Storage URL error:', e.message);
-            if (isManagedStoragePath(storagePath)) _setMissingStorage(storagePath);
             return isManagedStoragePath(storagePath) ? '' : pathOrUrl;
         } finally {
             storageUrlRequests.delete(storagePath);
@@ -500,16 +494,14 @@ export async function renderUnassignedUI() {
 
         item.appendChild(zoomWrapper);
         item.appendChild(btns);
-        const src = await getStorageUrl(img);
+        const src = await getStorageUrl(img, true);
         if (renderId !== unassignedRenderId) return;
         if (src) imgEl.src = src;
         else imgEl.removeAttribute('src');
-        imgEl.onclick = () => openZoom(src);
+        imgEl.onclick = () => void zoomOriginal(img);
         container.appendChild(item);
         if (window.updateBadgeUI) window.updateBadgeUI(encodedPath);
-        if (src && (!state.appData.tickers[img] || state.appData.tickers[img] === '???') && window.runOCR) {
-            window.runOCR(encodedPath);
-        }
+        if (src) queueVisibleTicker(img);
     }));
     if (renderId !== unassignedRenderId) return;
     if (leftCount > 0) {
@@ -603,7 +595,17 @@ function renderScreensDateStrip() {
     }
 }
 
+function queueVisibleTicker(path) {
+    if (resourcePolicy().ocr === 'manual') return;
+    if (document.hidden || state.CURRENT_VIEWED_USER !== state.USER_DOC_NAME || state.appData.tickers?.[path]) return;
+    void window.enqueueOCR?.(encodeURIComponent(path), { background: true }).catch(error => console.warn('[OCR]', error));
+}
+
 export async function renderAssignedScreens() {
+    if (!document.getElementById('view-screens')?.classList.contains('active')) return;
+    const renderId = ++assignedRenderId;
+    assignedObserver?.disconnect();
+    assignedObserver = null;
     renderScreensDateStrip();
     cleanupDuplicateScreensDetailTitles();
     void renderUnassignedUI();
@@ -631,8 +633,7 @@ export async function renderAssignedScreens() {
     assignedContainer.innerHTML = '';
     let count = 0; let currentDayImages = [];
 
-    // Презавантажуємо blob URL для Firebase Storage
-    const allFilenames = SCREEN_CATS.flatMap(cat => screens[cat.id] || []);
+    const allFilenames = Object.values(screens).flat();
     const screenCategories = multiDay
         ? [{ id: 'multi', name: 'Скріншоти за вибрані дні', color: 'var(--accent)' }]
         : SCREEN_CATS;
@@ -641,14 +642,34 @@ export async function renderAssignedScreens() {
     const visibleCats = activeFilter === 'all' || multiDay
         ? screenCategories
         : screenCategories.filter(cat => cat.id === activeFilter);
-    const srcMap = {};
-    await Promise.all(allFilenames.map(async f => {
-        srcMap[f] = await getStorageUrl(f);
-    }));
-    const visibleSources = visibleCats
-        .flatMap(cat => screens[cat.id] || [])
-        .map(filename => srcMap[filename])
-        .filter(Boolean);
+    // Render controls immediately. Resolve only nearby cards, at most four
+    // at a time, and discard completions after navigation or a filter change.
+    const visibleFiles = visibleCats.flatMap(cat => screens[cat.id] || []);
+    const waiting = [];
+    let active = 0;
+    const pump = () => {
+        while (renderId === assignedRenderId && active < 4 && waiting.length) {
+            const img = waiting.shift();
+            const path = img.dataset.storagePath;
+            active++;
+            void getStorageUrl(path, true).then(src => {
+                if (renderId !== assignedRenderId || !img.isConnected) return;
+                if (!src) { img.alt = 'Скріншот недоступний'; return; }
+                img.src = src;
+                queueVisibleTicker(path);
+            }).catch(error => console.warn('[Screens]', error)).finally(() => { active--; pump(); });
+        }
+    };
+    if (typeof IntersectionObserver !== 'undefined') {
+        assignedObserver = new IntersectionObserver((entries, observer) => {
+            for (const entry of entries) {
+                if (!entry.isIntersecting) continue;
+                observer.unobserve(entry.target);
+                waiting.push(entry.target);
+            }
+            pump();
+        }, { rootMargin: resourcePolicy().ocr === 'extended' ? '900px' : '300px' });
+    }
 
     const filterBar = document.createElement('div');
     filterBar.className = 'screen-category-filter';
@@ -685,7 +706,6 @@ export async function renderAssignedScreens() {
 
         list.forEach(filename => {
             const encodedPath = encodeURIComponent(filename);
-            const src = srcMap[filename] || '';
             const cleanId = 'ticker-' + filename.replace(/[^a-zA-Z0-9]/g, '');
             currentDayImages.push(encodedPath);
             const tags = (state.appData.screenTags && state.appData.screenTags[filename]) || [];
@@ -701,10 +721,13 @@ export async function renderAssignedScreens() {
             const badge = document.createElement('div');
             badge.className = 'ticker-badge'; badge.id = cleanId;
             const imgEl = document.createElement('img');
-            imgEl.src = src; imgEl.title = 'Клікніть, щоб збільшити';
-            if (!src) imgEl.removeAttribute('src');
+            imgEl.title = 'Клікніть, щоб збільшити';
+            imgEl.alt = 'Скріншот угоди';
+            imgEl.dataset.storagePath = filename;
             imgEl.loading = 'lazy';
-            imgEl.addEventListener('click', () => openZoomGallery(src, visibleSources));
+            imgEl.addEventListener('click', () => void zoomOriginal(filename, visibleFiles));
+            if (assignedObserver) assignedObserver.observe(imgEl);
+            else waiting.push(imgEl);
             zoomWrap.appendChild(badge); zoomWrap.appendChild(imgEl);
 
             // Action buttons
@@ -784,6 +807,7 @@ export async function renderAssignedScreens() {
         });
         assignedContainer.appendChild(catDiv);
     });
+    pump();
     if (allFilenames.length === 0 || (activeFilter !== 'all' && count === 0)) {
         const empty = document.createElement('div');
         empty.className = 'screen-empty-state';
@@ -808,13 +832,16 @@ export async function loadImages() {
     state.unassignedVisibleCount = 5; 
     try {
         await renderAssignedScreens();
-        window.enqueueBackgroundOCRForAllScreens?.();
     } finally {
         hideGlobalLoader('screens-load');
     }
 }
 
 export function disposeScreensView() {
+    assignedRenderId++;
+    unassignedRenderId++;
+    assignedObserver?.disconnect();
+    assignedObserver = null;
     const assignedContainer = document.getElementById('assigned-container');
     if (assignedContainer) assignedContainer.innerHTML = '';
 
@@ -1138,10 +1165,10 @@ window.runTagSearch = function() {
 
         const img = document.createElement('img');
         img.style.cssText = 'width:120px; height:80px; object-fit:cover; border-radius:6px; cursor:pointer; flex-shrink:0;';
-        getStorageUrl(r.filename).then(src => {
+        getStorageUrl(r.filename, true).then(src => {
             if (src) img.src = src;
             else img.removeAttribute('src');
-            img.onclick = () => openZoom(src);
+            img.onclick = () => void zoomOriginal(r.filename);
         });
 
         const info    = document.createElement('div');

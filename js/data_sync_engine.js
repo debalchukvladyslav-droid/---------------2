@@ -6,7 +6,7 @@ import { isSupabaseProjectRestricted, SUPABASE_RESTRICTED_MESSAGE } from './supa
 export function createDataSyncEngine({ transport, store = localStore, onChange = () => {}, onSnapshot = () => {},
     onState = () => {}, online = () => globalThis.navigator?.onLine !== false, now = Date.now,
     schedule = setTimeout, cancel = clearTimeout, random = Math.random, lock = null, conflictPolicy = 'manual',
-    idleDelay = 300000 } = {}) {
+    idleDelay = 300000, visible = () => !globalThis.document?.hidden } = {}) {
     let userId = null;
     let generation = 0;
     let activeTask = null;
@@ -29,15 +29,21 @@ export function createDataSyncEngine({ transport, store = localStore, onChange =
         return { pending, conflicts: conflicts.length, blocked: !!blocked };
     }
 
-    function wake(delay = 0) {
+    function wake(delay = 0, idle = false) {
         if (!userId) return;
         if (timer) cancel(timer);
-        timer = schedule(() => { timer = null; void run().catch(() => {}); }, delay);
+        timer = schedule(() => {
+            timer = null;
+            if (idle && !visible()) { wake(idleDelay, true); return; }
+            void run().catch(() => {});
+        }, delay);
         timer?.unref?.();
     }
 
-    async function snapshot(user, version) {
-        const metadata = await transport.metadata(user);
+    async function snapshot(user, version, initial = false) {
+        const metadata = initial && transport.initialMetadata
+            ? await transport.initialMetadata(user) : await transport.metadata(user);
+        if (!current(user, version)) return;
         const rows = await transport.snapshot(user);
         if (!current(user, version)) return;
         await store.replaceServerSnapshot(user, rows, { ...metadata, initialized: true });
@@ -48,7 +54,7 @@ export function createDataSyncEngine({ transport, store = localStore, onChange =
 
     async function pull(user, version) {
         let metadata = await store.readSyncMetadata(user);
-        if (!metadata || metadata.initialized === false) { await snapshot(user, version); metadata = await store.readSyncMetadata(user); }
+        if (!metadata || metadata.initialized === false) { await snapshot(user, version, true); metadata = await store.readSyncMetadata(user); }
         while (current(user, version)) {
             const response = await transport.pull(user, metadata.cursor || 0);
             if (!current(user, version)) return;
@@ -177,6 +183,10 @@ export function createDataSyncEngine({ transport, store = localStore, onChange =
             wake(0);
             return;
         }
+        // An explicit sync supersedes the scheduled start. Keep notifications
+        // received during this run, including while reading the queue below.
+        if (timer) cancel(timer);
+        timer = null;
         const user = userId;
         const version = generation;
         const task = async () => synchronize(user, version, requireServer);
@@ -197,18 +207,21 @@ export function createDataSyncEngine({ transport, store = localStore, onChange =
             } finally {
                 activeTask = null;
                 if (userId && !current(user, version)) wake(0);
+                else if (userId && !online()) wake(idleDelay);
                 else if (userId && failures) wake(Math.max(retryDelay(failures - 1, random), restrictedUntil - now()));
                 else if (userId) {
                     let delay = idleDelay;
+                    let idle = false;
                     try {
                         const operations = await store.listDataOperations(user);
                         const pending = (operations || []).filter(operation => operation.status === 'pending');
+                        idle = !pending.length;
                         if (pending.length) {
                             const waiting = pending.map(operation => Number(operation.nextAttemptAt) || 0).filter(at => at > now());
                             delay = waiting.length ? Math.max(250, Math.min(...waiting) - now()) : 250;
                         }
                     } catch { delay = idleDelay; }
-                    if (userId === user) wake(delay);
+                    if (current(user, version) && !timer) wake(delay, idle);
                 }
             }
         })();

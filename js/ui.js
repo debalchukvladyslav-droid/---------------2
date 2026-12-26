@@ -801,7 +801,7 @@ async function runMainTabWork(tab) {
         if (settingsPanel && !settingsPanel.classList.contains('initially-hidden') && window.loadLatestImageForOCR) {
             tasks.push(Promise.resolve(window.loadLatestImageForOCR()));
         }
-        if (window.syncDriveScreenshots) tasks.push(Promise.resolve(window.syncDriveScreenshots(true)));
+        if (window.syncDriveScreenshots) void window.syncDriveScreenshots(true).catch(error => console.warn('[Screens] Drive', error));
         if (window.refreshReviewRequestButtons) tasks.push(Promise.resolve(window.refreshReviewRequestButtons()));
     }
     if (tab === 'stop-errors') {

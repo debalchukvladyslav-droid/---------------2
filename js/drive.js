@@ -1,4 +1,5 @@
 // === js/drive.js ===
+import { resourcePolicy } from './resource_policy.js';
 import { state } from './state.js';
 import { saveSettings } from './storage.js';
 import { loadImages } from './gallery.js';
@@ -21,6 +22,9 @@ let _gapiInited = false;
 let _gsiIniting = null;
 let _syncInProgress = false;
 let _lastSuccessfulSyncAt = 0;
+let syncKey = '';
+let registryRevision = '';
+let retryAt = 0;
 
 function driveAccessTokenStorageKey() {
     return state.myUserId ? `pj:driveAT:${state.myUserId}` : null;
@@ -249,12 +253,19 @@ export async function syncDriveScreenshots(silent = false) {
         if (!silent) showToast('Підключіть папку Google Drive.');
         return;
     }
-    if (shouldSkipSilentDriveSync({ silent, lastSuccessfulSyncAt: _lastSuccessfulSyncAt })) return;
+    const key = state.myUserId + ':' + folderId;
+    if (syncKey !== key) {
+        syncKey = key;
+        registryRevision = '';
+        retryAt = _lastSuccessfulSyncAt = 0;
+    }
+    if (silent && (resourcePolicy().paused || Date.now() < retryAt)) return;
+    if (shouldSkipSilentDriveSync({ silent, lastSuccessfulSyncAt: _lastSuccessfulSyncAt, ttl: resourcePolicy().drive * 60_000 })) return;
     const owner = state.myUserId;
     _syncInProgress = true;
     const statusEl = document.getElementById('drive-sync-status');
     if (statusEl) statusEl.textContent = 'Перевіряємо скріншоти Google Drive…';
-    showGlobalLoader('drive-sync', 'Синхронізація Google Drive…');
+    if (!silent) showGlobalLoader('drive-sync', 'Синхронізація Google Drive…');
     try {
         const response = await fetchWithSession('/api/drive-service?action=sync', {
             method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ folderId, force: !silent }),
@@ -262,18 +273,27 @@ export async function syncDriveScreenshots(silent = false) {
         const result = await response.json();
         if (!response.ok || !result.ok) throw Object.assign(new Error(result.error || 'Не вдалося синхронізувати Google Drive.'), { status: response.status, code: result.code });
         if (state.myUserId !== owner) return;
+        if (silent && result.revision && !result.continue && result.revision === registryRevision && (result.cached || result.unchanged)) {
+            _lastSuccessfulSyncAt = Date.now();
+            if (statusEl) statusEl.textContent = 'Скріншоти актуальні';
+            return;
+        }
         const rows = await loadScreenshotRegistry(owner);
         if (state.myUserId !== owner) return;
         const before = JSON.stringify(state.appData.screenMeta || {});
         const added = mergeScreenshotRegistry(state.appData, rows);
-        if (added || before !== JSON.stringify(state.appData.screenMeta || {})) await saveSettings();
+        const changed = added || before !== JSON.stringify(state.appData.screenMeta || {});
+        if (changed) await saveSettings();
         if (state.myUserId !== owner) return;
-        if (document.getElementById('view-screens')?.classList.contains('active')) await loadImages();
+        if ((changed || !silent) && document.getElementById('view-screens')?.classList.contains('active')) await loadImages();
         _lastSuccessfulSyncAt = Date.now();
+        registryRevision = result.continue ? '' : result.revision || '';
+        retryAt = 0;
         if (statusEl) statusEl.textContent = result.continue ? 'Індексація продовжиться у фоні' : added ? 'Додано скріншотів: ' + added : 'Скріншоти актуальні';
         setDriveServiceStatus('Скріншоти доступні з Google Drive', 'success');
         if (!silent) showToast(added ? 'Додано скріншотів: ' + added : 'Скріншоти актуальні');
     } catch (error) {
+        retryAt = Date.now() + (isQuietDriveSyncError(error) ? 30 : 5) * 60_000;
         console.warn('[Drive] reference sync:', error?.message || error);
         if (state.myUserId === owner) {
             const message = driveSyncErrorMessage(error);
@@ -282,7 +302,7 @@ export async function syncDriveScreenshots(silent = false) {
         }
     } finally {
         _syncInProgress = false;
-        hideGlobalLoader('drive-sync');
+        if (!silent) hideGlobalLoader('drive-sync');
     }
 }
 

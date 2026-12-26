@@ -178,3 +178,52 @@ test('a failed vendor script is removed and the next request retries successfull
     await loadScriptOnce('/vendor/example.js');
     assert.equal(scripts.length, 2);
 });
+
+async function startupGuard() {
+    const listeners = {}, buttonListeners = {};
+    let timer, timerMs, reloads = 0;
+    const root = { isConnected: true, setAttribute(name, value) { this[name] = value; } };
+    const message = { textContent: 'Завантаження інтерфейсу…' };
+    const retry = { hidden: true, addEventListener: (name, fn) => { buttonListeners[name] = fn; } };
+    const window = { addEventListener: (name, fn) => { listeners[name] = fn; }, location: { reload: () => reloads++ } };
+    const elements = { 'auth-startup': root, 'auth-startup-message': message, 'auth-startup-retry': retry };
+    vm.runInNewContext(await readFile(new URL('../js/startup.js', import.meta.url), 'utf8'), {
+        document: { getElementById: (id) => elements[id] }, window,
+        setTimeout: (fn, ms) => { timer = fn; timerMs = ms; return 1; }, clearTimeout() {},
+    });
+    return { root, message, retry, listeners, window, buttonListeners, timer, timerMs, reloads: () => reloads };
+}
+
+test('a failed entry script or rejected auth fragment leaves a working retry control', async () => {
+    for (const kind of ['script', 'rejection']) {
+        const guard = await startupGuard();
+        assert.equal(guard.retry.hidden, true);
+        if (kind === 'script') guard.listeners.error({ type: 'error', target: { tagName: 'SCRIPT' } });
+        else guard.listeners.unhandledrejection({ type: 'unhandledrejection' });
+        assert.equal(guard.retry.hidden, false);
+        assert.equal(guard.root['aria-busy'], 'false');
+        assert.match(guard.message.textContent, /Не вдалося/);
+        guard.buttonListeners.click();
+        assert.equal(guard.reloads(), 1);
+    }
+});
+
+test('slow startup offers retry but loaded auth UI is never replaced by stale errors', async () => {
+    const slow = await startupGuard();
+    assert.equal(slow.timerMs, 20000);
+    slow.timer();
+    assert.equal(slow.retry.hidden, false);
+    assert.match(slow.message.textContent, /довше/);
+    const loaded = await startupGuard();
+    loaded.root.isConnected = false;
+    loaded.listeners.error({ type: 'error', target: loaded.window });
+    loaded.timer();
+    assert.equal(loaded.retry.hidden, true);
+    assert.equal(loaded.message.textContent, 'Завантаження інтерфейсу…');
+});
+
+test('an image or stylesheet failure does not claim that JavaScript startup failed', async () => {
+    const guard = await startupGuard();
+    for (const tagName of ['IMG', 'LINK']) guard.listeners.error({ type: 'error', target: { tagName } });
+    assert.equal(guard.retry.hidden, true);
+});

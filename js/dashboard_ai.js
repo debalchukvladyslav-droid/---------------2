@@ -1,3 +1,4 @@
+import { resourcePolicy } from './resource_policy.js';
 import { state } from './state.js';
 import { callGemini, getGeminiKeys } from './ai.js';
 import { buildTradeTypeAIContext } from './trade_type_analysis.js';
@@ -327,7 +328,7 @@ export async function renderDashboardAI(options = {}) {
     const decorated = decorateWithNudge(baseBrief, data);
     render(decorated, valid ? cache.updatedAt : '');
     void teamMomentum().then((rows) => render(withTeamMomentum(decorated, rows), valid ? cache.updatedAt : ''));
-    if ((!valid || options.force) && days.length) void askAI(days, fallback, key);
+    if ((options.force || (!valid && resourcePolicy().autoAI)) && days.length) void askAI(days, fallback, key);
 }
 
 export function refreshDashboardAI() {

@@ -38,7 +38,8 @@ export default async function handler(req, res) {
         }));
     }
 
-    const cacheKey = `finnhub:${tickers.join(',') || 'market'}:${fromTs || ''}:${toTs || ''}`;
+    const allowAI = req.query?.ai === '1';
+    const cacheKey = `finnhub:${allowAI}:${tickers.join(',') || 'market'}:${fromTs || ''}:${toTs || ''}`;
     const cached = cache.get(cacheKey);
     if (cached && Date.now() - cached.ts < CACHE_TTL_MS) {
         return res.status(200).json({ ...cached.payload, cached: true });
@@ -72,7 +73,8 @@ export default async function handler(req, res) {
             newsWindow: fromTs && toTs ? { fromTs, toTs, matched: windowTickerItems.length } : null,
             items: [...generalItems, ...tickerItems].slice(0, MAX_NEWS_ITEMS),
             updatedAt: new Date().toISOString(),
-        });
+        }, allowAI);
+        if (cache.size >= 100) cache.delete(cache.keys().next().value);
         cache.set(cacheKey, { ts: Date.now(), payload });
         return res.status(200).json(payload);
     } catch (error) {
@@ -252,18 +254,18 @@ function normalizeHttpUrl(value) {
     }
 }
 
-async function translatePayloadUk(payload) {
+async function translatePayloadUk(payload, allowAI) {
     const items = Array.isArray(payload?.items) ? payload.items : [];
     if (!items.length) return payload;
 
     let translatedItems = items;
     let translation = null;
-    const apiKey = getGeminiApiKey();
+    const apiKey = allowAI ? getGeminiApiKey() : '';
     if (!apiKey) {
         translation = {
             ok: false,
             provider: 'gemini',
-            reason: 'Gemini API key is not configured on server',
+            reason: allowAI ? 'Gemini API key is not configured on server' : 'Manual translation mode',
         };
     } else {
         try {

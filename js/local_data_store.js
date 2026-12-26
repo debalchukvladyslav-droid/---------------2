@@ -219,6 +219,7 @@ export async function cacheValue(userId, name, value, options = {}) {
         const key = `${userId}:${name}`;
         const existing = await requestValue(stores[STORES.values].get(key));
         if (name === 'settings' && existing?.dirty) return;
+        if (name === 'settings' && options.mergeProfile) value = { ...existing?.value, ...value };
         const record = { ...existing, key, userId, name, value: cloneData(value), cachedAt: Date.now() };
         if (name === 'settings') Object.assign(record, { serverValue: cloneData(value), version: options.version ?? existing?.version ?? 0, dirty: 0 });
         stores[STORES.values].put(record);
@@ -486,6 +487,7 @@ export async function applyRemoteChanges(userId, response) {
             store.put(record);
             changed.push({ ...change, record: cloneData(record), localDirty: !!record.dirty });
         }
+        if (meta.initialized) delete meta.settings;
         stores[STORES.values].put({ key: metaKey, userId, name: 'sync-meta', cachedAt: Date.now(), value: { ...meta, epoch: response.epoch, cursor: response.cursor } });
         return { changed, epochChanged };
     });
@@ -495,13 +497,14 @@ export async function replaceServerSnapshot(userId, rows, metadata) {
         const previous = await requestValue(stores[STORES.values].get(`${userId}:sync-meta`));
         const epochChanged = previous?.value?.epoch != null && String(previous.value.epoch) !== String(metadata.epoch);
         const existingRows = (await requestValue(stores[STORES.days].getAll()) || []).filter(row => row.userId === userId);
+        const byDate = new Map(existingRows.map(record => [record.tradeDate, record]));
         const incomingDates = new Set(rows.map(row => row.trade_date));
         for (const record of existingRows) {
             if (epochChanged && record.dirty) stores[STORES.values].put({ key: `${userId}:quarantine:${record.epoch}:${record.tradeDate}`, userId, name: 'quarantine', value: record });
             if (epochChanged || (!record.dirty && !incomingDates.has(record.tradeDate))) stores[STORES.days].delete(record.key);
         }
         for (const row of rows) {
-            const existing = epochChanged ? null : existingRows.find(record => record.tradeDate === row.trade_date);
+            const existing = epochChanged ? null : byDate.get(row.trade_date);
             if (existing?.dirty) continue;
             stores[STORES.days].put({ ...makeRecord(userId, 'journal', row.trade_date), row: cloneData(row), serverValue: canonicalJournalRow(row),
                 version: row.sync_version || 0, epoch: metadata.epoch, dirty: 0, cachedAt: Date.now() });
@@ -538,7 +541,10 @@ export async function replaceServerSnapshot(userId, rows, metadata) {
             record.localRevision = Math.max(record.localRevision || 0, operation.localRevision || 0);
         }
         for (const record of rebased.values()) stores[record.tradeDate ? STORES.days : STORES.values].put(record);
-        stores[STORES.values].put({ key: `${userId}:sync-meta`, userId, name: 'sync-meta', value: { ...previous?.value, ...metadata } });
+        // Do not clone the entire screenshot registry on every cursor read.
+        const checkpoint = { ...previous?.value, ...metadata };
+        delete checkpoint.settings;
+        stores[STORES.values].put({ key: `${userId}:sync-meta`, userId, name: 'sync-meta', value: checkpoint });
         return { epochChanged };
     });
 }

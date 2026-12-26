@@ -7,7 +7,8 @@ import { getDriveMediaUrl, clearDriveMediaUrls } from './drive_media.js';
 const DEFAULT_SIGNED_URL_TTL = 60 * 60;
 const AVATAR_SIGNED_URL_TTL = 24 * 60 * 60;
 const SIGNED_URL_CACHE_SAFETY_MS = 60 * 1000;
-const signedUrlCache = new Map();
+let signedUrlCache = new Map();
+const signing = new Map();
 
 function normalizePath(input = '') {
     return decodeURIComponent(String(input || '').trim());
@@ -153,47 +154,43 @@ async function createSignedUrlViaServer(candidate, ttl = DEFAULT_SIGNED_URL_TTL)
     return payload.signedUrl || '';
 }
 
+async function signCandidate(candidate, ttl) {
+    // Only the avatar proxy may read another user's private avatar.
+    if (candidate.bucket === 'avatars') {
+        const url = await createSignedUrlViaServer(candidate, ttl);
+        if (url) return url;
+    }
+    const { data, error } = await supabase.storage.from(candidate.bucket).createSignedUrl(candidate.objectPath, ttl);
+    if (!error && data?.signedUrl) return data.signedUrl;
+    if (candidate.bucket === 'assets' || candidate.bucket === 'avatars') return '';
+    return createSignedUrlViaServer(candidate, ttl);
+}
+
 async function createFirstSignedUrl(candidates, ttl = DEFAULT_SIGNED_URL_TTL) {
+    const cache = signedUrlCache;
     for (const candidate of candidates) {
-        const cacheKey = `${candidate.bucket}/${candidate.objectPath}`;
-        const cached = signedUrlCache.get(cacheKey);
+        const key = candidate.bucket + '/' + candidate.objectPath;
+        const cached = cache.get(key);
         if (cached?.url && cached.expiresAt > Date.now() + SIGNED_URL_CACHE_SAFETY_MS) {
             return { ...candidate, url: cached.url };
         }
-
-        if (candidate.bucket === 'avatars') {
-            const serverSignedUrl = await createSignedUrlViaServer(candidate, ttl);
-            if (serverSignedUrl) {
-                signedUrlCache.set(cacheKey, {
-                    url: serverSignedUrl,
-                    expiresAt: Date.now() + ttl * 1000,
-                });
-                return { ...candidate, url: serverSignedUrl };
-            }
-        }
-
-        const { data, error } = await supabase.storage
-            .from(candidate.bucket)
-            .createSignedUrl(candidate.objectPath, ttl);
-
-        if (!error && data?.signedUrl) {
-            signedUrlCache.set(cacheKey, {
-                url: data.signedUrl,
-                expiresAt: Date.now() + ttl * 1000,
+        if (globalThis.navigator?.onLine === false) continue;
+        // Several copies of the team list can paint the same avatar at once.
+        const requestKey = JSON.stringify([key, ttl]);
+        let task = signing.get(requestKey);
+        if (!task) {
+            task = signCandidate(candidate, ttl).finally(() => {
+                if (signing.get(requestKey) === task) signing.delete(requestKey);
             });
-            return { ...candidate, url: data.signedUrl };
+            signing.set(requestKey, task);
         }
-
-        const serverSignedUrl = await createSignedUrlViaServer(candidate, ttl);
-        if (serverSignedUrl) {
-            signedUrlCache.set(cacheKey, {
-                url: serverSignedUrl,
-                expiresAt: Date.now() + ttl * 1000,
-            });
-            return { ...candidate, url: serverSignedUrl };
+        const url = await task;
+        if (cache !== signedUrlCache) return null;
+        if (url) {
+            cache.set(key, { url, expiresAt: Date.now() + ttl * 1000 });
+            return { ...candidate, url };
         }
     }
-
     return null;
 }
 
@@ -207,12 +204,12 @@ export async function ensureSupabaseStorageUser() {
     return user;
 }
 
-export async function getSupabaseStorageUrl(pathOrUrl, ttl = DEFAULT_SIGNED_URL_TTL) {
+export async function getSupabaseStorageUrl(pathOrUrl, ttl = DEFAULT_SIGNED_URL_TTL, preview = false) {
     const value = normalizePath(pathOrUrl);
     if (!value) return '';
     const meta = state.appData?.screenMeta?.[value];
     if (meta?.remoteOnly || (meta?.source === 'drive' && meta?.driveId) || /\/drive\/[A-Za-z0-9_-]+\//.test(value)) {
-        const remote = await getDriveMediaUrl(value, meta?.driveModifiedTime || '').catch(() => '');
+        const remote = await getDriveMediaUrl(value, meta?.driveModifiedTime || '', preview).catch(() => '');
         if (remote || meta?.remoteOnly || value.endsWith('/reference')) return remote;
     }
     const supabaseUrlCandidate = getSupabaseUrlCandidate(value);
@@ -256,8 +253,11 @@ export async function deleteFromSupabaseStorage(storagePathOrUrl) {
 
 let driveMediaOwner = null;
 supabase.auth.onAuthStateChange((event, session) => {
-    signedUrlCache.clear();
     const owner = session?.user?.id || null;
+    if (event === 'SIGNED_OUT' || owner !== driveMediaOwner) {
+        signedUrlCache = new Map();
+        signing.clear();
+    }
     if (event === 'SIGNED_OUT' || (driveMediaOwner && owner && driveMediaOwner !== owner)) clearDriveMediaUrls();
     driveMediaOwner = owner;
 });

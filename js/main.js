@@ -1,6 +1,7 @@
 // === js/main.js ===
 
 // 1. ІМПОРТИ
+import { monitorPolicy, refreshPolicyIfDue } from './resource_policy.js';
 import { supabase } from './supabase.js';
 import { isSupabaseAuthUnavailable, isSupabaseProjectRestricted, SUPABASE_RESTRICTED_MESSAGE } from './supabase_errors.js';
 import { loadBootProfile, isExpiredSessionError } from './boot_profile.js';
@@ -182,10 +183,6 @@ window.analyzeLossPatterns = analyzeLossPatterns;
 window.renderLossPatternAnalysis = renderLossPatternAnalysis;
 
 let manualSyncInProgress = false;
-let manualSyncIntervalId = null;
-const MANUAL_SYNC_INTERVAL_MS = 5 * 60 * 1000;
-const AUTO_MANUAL_SYNC_DISABLED = true;
-
 async function runManualSyncStep(name, fn, options = {}) {
     const optional = options.optional !== false;
     if (typeof fn !== 'function') return { name, ok: true, skipped: true };
@@ -203,7 +200,6 @@ async function manualSyncAll(trigger = null, options = {}) {
     if (manualSyncInProgress) return;
     manualSyncInProgress = true;
     const quiet = options.quiet === true;
-    const startup = options.startup === true;
     const btn = quiet ? null : (trigger || document.getElementById('manual-sync-btn'));
     const prevTitle = btn?.getAttribute('title') || '';
     if (btn) {
@@ -221,18 +217,15 @@ async function manualSyncAll(trigger = null, options = {}) {
         // Trades, Drive, резервної копії та фонового OCR.
         if (document.getElementById('view-dash')?.classList.contains('active')) {
             void Promise.all([
-                runManualSyncStep('dashboard-news', () => renderDashboardNews()),
-                runManualSyncStep('market-sentiment', () => renderMarketSentiment()),
+                runManualSyncStep('dashboard-news', () => renderDashboardNews({ force: !quiet })),
+                runManualSyncStep('market-sentiment', () => renderMarketSentiment({ force: !quiet })),
                 runManualSyncStep('market-aggressiveness', () => renderMarketAggressiveness({ force: true })),
                 runManualSyncStep('next-session', () => renderNextSessionAggressiveness()),
             ]).catch((error) => console.warn('[Dashboard feeds]', error?.message || error));
         }
         const steps = [
             await runManualSyncStep('save-server', () => flushPendingDataSync(), { optional: false }),
-            // initializeApp already loaded complete daily_metrics (including
-            // Trades) for the current and previous months. A startup sync must
-            // not immediately repeat the old all-history journal query.
-            await runManualSyncStep('load-trades', () => startup ? null : loadTradeDays()),
+            await runManualSyncStep('load-trades', () => loadTradeDays()),
             // Google Sheets must be checked before optional services: a backup or
             // Drive failure must never prevent a new trade from reaching calendar PnL.
             await runManualSyncStep('google-sheet', () => isOwnProfile ? window.refreshSheetMatchesAfterTradesImport?.({
@@ -241,11 +234,10 @@ async function manualSyncAll(trigger = null, options = {}) {
                 forceFresh: !quiet,
             }) : null),
             await runManualSyncStep('backup', () => isOwnProfile ? createCompressedBackup({
-                reason: startup ? 'startup-sync' : 'manual-sync',
+                reason: 'manual-sync',
                 minIntervalMs: 6 * 60 * 60 * 1000,
             }) : null),
-            await runManualSyncStep('drive-screenshots', () => isOwnProfile ? syncDriveScreenshots(true) : null),
-            await runManualSyncStep('background-ocr', () => isOwnProfile ? window.enqueueBackgroundOCRForAllScreens?.() : null),
+            await runManualSyncStep('drive-screenshots', () => isOwnProfile ? syncDriveScreenshots(quiet) : null),
             await runManualSyncStep('calendar-view', () => window.renderView?.()),
             await runManualSyncStep('screens-view', () => document.getElementById('view-screens')?.classList.contains('active') ? loadImages() : null),
             await runManualSyncStep('stats-view', () => document.getElementById('view-stats')?.classList.contains('active') ? refreshStatsView() : null),
@@ -279,36 +271,15 @@ async function manualSyncAll(trigger = null, options = {}) {
     }
 }
 
-function startManualSyncScheduler() {
-    stopManualSyncScheduler();
-    if (AUTO_MANUAL_SYNC_DISABLED) return;
-    const runScheduledSync = () => {
-        if (!state.USER_DOC_NAME) return;
-        void manualSyncAll(null, { quiet: true }).catch((error) => {
-            console.warn('[Scheduled sync]', error?.message || error);
-        });
-    };
-    // Let the initial app render finish before starting the full network sync.
-    setTimeout(runScheduledSync, 30000);
-    manualSyncIntervalId = setInterval(runScheduledSync, MANUAL_SYNC_INTERVAL_MS);
-}
-
-function stopManualSyncScheduler() {
-    if (!manualSyncIntervalId) return;
-    clearInterval(manualSyncIntervalId);
-    manualSyncIntervalId = null;
-}
-
-function runStartupManualSync(userId) {
-    // Run the same full sync as the header button after the primary profile and
-    // the two calendar months are visible. Dashboard feeds start in parallel and
-    // can never hold the journal synchronization queue.
+// Journal deltas, dashboard feeds and Sheets already start independently.
+// Keep automatic restore points without replaying every manual action at login.
+function scheduleStartupBackup(userId) {
     setTimeout(() => {
-        if (!state.USER_DOC_NAME || state.myUserId !== userId) return;
-        void manualSyncAll(null, { quiet: true, startup: true }).catch((error) => {
-            console.warn('[Startup sync]', error?.message || error);
-        });
-    }, 800);
+        if (!userId || state.myUserId !== userId || state.offlineBoot || navigator.onLine === false
+            || state.CURRENT_VIEWED_USER !== state.USER_DOC_NAME) return;
+        void createCompressedBackup({ reason: 'startup-sync', minIntervalMs: 6 * 60 * 60 * 1000 })
+            .catch(error => console.warn('[Startup backup]', error?.message || error));
+    }, 15000);
 }
 
 window.manualSyncAll = manualSyncAll;
@@ -991,7 +962,7 @@ window.syncSessionReviewScreens = async function() {
     const originalText = button?.textContent || '↻ Синхронізувати';
     if (button) { button.disabled = true; button.textContent = '↻ Синхронізація…'; }
     try {
-        await syncDriveScreenshots(true);
+        await syncDriveScreenshots(false);
         const today = getTodayEST();
         sessionReviewScreens = collectSessionReviewScreens(today, sessionReviewIncludesYesterday);
         sessionReviewScreenIndex = 0;
@@ -1040,7 +1011,7 @@ window.snoozeSessionReview = function() {
 
 let sessionReviewCheckRunning = false;
 async function checkAndShowSessionReview() {
-    if (sessionReviewCheckRunning) return;
+    if (sessionReviewCheckRunning || document.hidden) return;
     if (!state.USER_DOC_NAME || state.CURRENT_VIEWED_USER !== state.USER_DOC_NAME) return;
     if (Date.now() < sessionReviewSnoozeUntil || document.body.classList.contains('onboarding-active')) return;
     const today = getTodayEST();
@@ -1488,12 +1459,12 @@ window.saveAllDaylossMonths = function() {
     });
 };
 
-window.retryInitApp = function() { hideLoadingToast(); initializeApp(); };
+window.retryInitApp = function() { hideLoadingToast(); void initializeApp().catch(() => showBootRetry()); };
 window._debugDay = () => console.log(state.appData.journal[state.selectedDateStr]);
 
 function hideLoadingToast() {
     const t = document.getElementById('_load-toast');
-    if (t) { t.style.opacity = '0'; setTimeout(() => t.style.display = 'none', 300); }
+    if (t) { t.style.opacity = '0'; setTimeout(() => { if (t.style.opacity === '0') t.style.display = 'none'; }, 300); }
 }
 
 // 3. СИНХРОНІЗАЦІЯ БАЗИ
@@ -1718,6 +1689,7 @@ async function bootApp(user) {
     state.USER_DOC_NAME = `${nick}_stats`;
     state.CURRENT_VIEWED_USER = state.USER_DOC_NAME;
     state.myUserId = user.id || null;
+    monitorPolicy(supabase, state.myUserId);
     setCurrentViewedUserId(user.id || null);
     if (await reloadIfSignedInAccountChanged(user.id)) {
         clearInitTimeout();
@@ -1739,7 +1711,7 @@ async function bootApp(user) {
         if (errEl) errEl.style.display = 'none';
 
         console.log('[INIT] 4/4 loading journal');
-        await withBootDeadline(initializeApp(), 'journal load', 25000);
+        await withBootDeadline(initializeApp(bootProfile?.settings), 'journal load', 25000);
         console.log('[INIT] boot completed');
         initTerminalShortcuts();
         void backfillCumulativeCalendarGaps().catch((error) => {
@@ -1758,7 +1730,7 @@ async function bootApp(user) {
 
         if (window.renderTeamSidebar) window.renderTeamSidebar();
         initSidebarAccount();
-        if (window.refreshSidebarAccount) await window.refreshSidebarAccount();
+        if (!state.offlineBoot) void refreshSidebarAccount().catch(error => console.warn('[Sidebar]', error));
         if (window.renderStatsSourceSelector) window.renderStatsSourceSelector();
         if (window.renderSettingsTradeTypes) window.renderSettingsTradeTypes();
         if (window.renderSettingsSituations) window.renderSettingsSituations();
@@ -1790,8 +1762,7 @@ async function bootApp(user) {
         setupOCRDrawing();
         cleanupUnusedAIRequests();
     }, 5000);
-    startManualSyncScheduler();
-    runStartupManualSync(user.id || null);
+    scheduleStartupBackup(user.id);
     initOnboarding({ user, saveSettings, switchMainTab });
     void import('./google_sheet_connector.js')
         .then((module) => module.autoConnectTraderSheet())
@@ -1819,10 +1790,10 @@ async function reloadIfSignedInAccountChanged(expectedUserId) {
 function showLoginScreen() {
     clearAuthSessionRetry();
     _appInitialized = false;
-    stopManualSyncScheduler();
     resetOnboardingRuntime();
     resetRouteForLoginScreen();
     resetRuntimeDataForAccountSwitch();
+    monitorPolicy(supabase, null);
     state.USER_DOC_NAME = '';
     state.CURRENT_VIEWED_USER = '';
     state.myUserId = null;
@@ -1953,9 +1924,9 @@ initAssistantPanel();
 document.addEventListener('app:shell-ready', initAssistantPanel);
 initPwa(); initTradeCardGestures();
 initRealtimeSync();
+setInterval(() => { if (!document.hidden) refreshPolicyIfDue(supabase, state.myUserId); }, 300_000);
 initDurableUploads();
 initDataHealth();
-initNotifications();
 initSheetTableView({ deferGoogleRestore: true });
 window.initSheetTableView = initSheetTableView;
 window.saveSheetMapping = saveSheetMapping;

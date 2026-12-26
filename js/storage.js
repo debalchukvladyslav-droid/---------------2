@@ -789,7 +789,7 @@ export function saveSettings() {
     return _settingsSavePromise;
 }
 
-export async function loadSettings() {
+export async function loadSettings(profileSettings) {
     const generation = _accountContextGeneration;
     const owner = state.myUserId;
     const appData = state.appData;
@@ -803,26 +803,24 @@ export async function loadSettings() {
             applySettingsPayload(cached.value);
         }
         if (navigator.onLine === false || state.offlineBoot) return;
-        const deadline = requestDeadline();
-        let data;
-        let error;
-        try {
-            ({ data, error } = await supabase
-                .from('profiles')
-                .select('settings')
-                .eq('id', user.id)
-                .abortSignal(deadline.signal)
-                .single());
-        } finally {
-            deadline.cancel();
+        let settings = profileSettings;
+        if (!settings) {
+            const deadline = requestDeadline();
+            try {
+                const { data, error } = await supabase.from('profiles').select('settings')
+                    .eq('id', user.id).abortSignal(deadline.signal).single();
+                if (error) throw error;
+                settings = data?.settings;
+            } finally { deadline.cancel(); }
         }
-        if (error) throw error;
         if (!current()) return;
-        if (data?.settings && typeof data.settings === 'object') {
-            await cacheValue(user.id, 'settings', data.settings);
+        if (settings && typeof settings === 'object') {
+            // profiles.settings excludes the normalized user_settings collections.
+            // Merge in the IndexedDB transaction so a late boot read cannot drop them.
+            await cacheValue(user.id, 'settings', settings, { mergeProfile: true });
             const effective = await readCachedValue(user.id, 'settings');
             if (!current() || _settingsSavePromise || _settingsSaveRequested) return;
-            applySettingsPayload(effective?.value || data.settings);
+            applySettingsPayload(effective?.value || settings);
             try {
                 const cachedTheme = JSON.parse(localStorage.getItem(`theme:${user.id}`) || 'null');
                 const cachedAt = Date.parse(cachedTheme?.updatedAt || 0);
@@ -1404,11 +1402,11 @@ function hideLoadingToast() {
     const t = document.getElementById('_load-toast');
     if (t) {
         t.style.opacity = '0';
-        setTimeout(() => { t.style.display = 'none'; }, 300);
+        setTimeout(() => { if (t.style.opacity === '0') t.style.display = 'none'; }, 300);
     }
 }
 
-export async function initializeApp() {
+export async function initializeApp(profileSettings) {
     console.log('⏳ Завантаження бази даних для:', state.CURRENT_VIEWED_USER);
     showGlobalLoader('app-init', 'Завантаження журналу...');
     let deferredServerNotice = false;
@@ -1465,7 +1463,7 @@ export async function initializeApp() {
             if (navigator.onLine === false || state.offlineBoot) return true;
             const [bootstrapLoaded] = await Promise.all([
                 loadBootstrapJournal(nick, viewedUserId, [prevMk, currentMk]),
-                isViewingOwnProfile ? loadSettings() : Promise.resolve(),
+                isViewingOwnProfile ? loadSettings(profileSettings) : Promise.resolve(),
             ]);
             if (!isCurrentProfileRequest(nick, viewedUserId)) return false;
             if (!bootstrapLoaded) {
@@ -1549,17 +1547,13 @@ export async function initializeApp() {
                 refreshWhenServerArrives();
             }
         }
-    } catch (e) {
-        console.error('Data load failed:', e);
-        state.appData = normalizeAppData(getDefaultAppData());
-        showLoadingToast('❌ Не вдалося завантажити дані.', true, true);
     } finally {
         hideGlobalLoader('app-init');
         if (!deferredServerNotice) hideLoadingToast();
     }
     if (deferredServerNotice) {
         showLoadingToast('Сервер журналу ще відповідає. Календар відкрито, дані оновляться автоматично.', true);
-        void serverJournal.finally(() => hideLoadingToast());
+        void serverJournal.then(hideLoadingToast, hideLoadingToast);
     }
 }
 

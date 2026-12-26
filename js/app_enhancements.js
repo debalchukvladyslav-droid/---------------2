@@ -439,6 +439,8 @@ function activateAction(action, trigger, event = null) {
         'export-data': () => window.exportData?.(),
         'file-picker': () => document.getElementById(trigger?.dataset?.target || '')?.click(),
         'logout': () => window.logout?.(),
+        'resource-refresh': () => import('./admin_resources.js').then(m => m.renderResources()),
+        'resource-save': () => import('./admin_resources.js').then(m => m.renderResources(true)),
         'admin-refresh': () => window.renderAdminPanel?.(),
         'admin-session-review-test': () => window.openSessionReviewTest?.(),
         'team-manager-open': () => window.openTeamManager?.(),

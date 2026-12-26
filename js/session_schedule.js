@@ -1,5 +1,5 @@
 export const TRADING_TIME_ZONE = 'America/New_York';
-const SERVER_TIME_CACHE_MS = 5 * 60 * 1000;
+const SERVER_TIME_CACHE_MS = 30 * 60 * 1000;
 let serverOffsetMs = null;
 let serverOffsetFetchedAt = 0;
 let serverTimeRequest = null;
@@ -7,6 +7,7 @@ let serverTimeRetryAt = 0;
 
 export async function getTrustedServerNow(options = {}) {
     const localNow = Date.now();
+    if (globalThis.navigator?.onLine === false) return new Date(localNow + (serverOffsetMs || 0));
     if (!options.force && localNow < serverTimeRetryAt) return new Date(localNow + (serverOffsetMs || 0));
     if (!options.force && serverOffsetMs != null && localNow - serverOffsetFetchedAt < SERVER_TIME_CACHE_MS) {
         return new Date(localNow + serverOffsetMs);
@@ -14,7 +15,7 @@ export async function getTrustedServerNow(options = {}) {
     if (!serverTimeRequest) {
         serverTimeRequest = (async () => {
             const requestStartedAt = Date.now();
-            const response = await fetch('/api/server-time', { cache: 'no-store', headers: { accept: 'application/json' } });
+            const response = await fetch('/api/server-time', { signal: AbortSignal.timeout(5000), cache: 'no-store', headers: { accept: 'application/json' } });
             const payload = await response.json().catch(() => ({}));
             if (!response.ok || !Number.isFinite(Number(payload.epochMs))) throw new Error('Server time unavailable');
             const requestFinishedAt = Date.now();

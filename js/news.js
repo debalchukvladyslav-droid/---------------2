@@ -1,10 +1,11 @@
+import { resourcePolicy } from './resource_policy.js';
 import { state } from './state.js';
 import { callGemini, getGeminiKeys } from './ai.js';
 import { safeExternalUrl, sanitizeHTML } from './sanitize.js';
 import { fetchWithSession } from './authenticated_fetch.js';
 import { fillUkrainianHeadlines, isUkrainianHeadline } from '../lib/news_uk.js';
 
-const CLIENT_CACHE_TTL_MS = 2 * 60 * 1000;
+const newsInterval = () => resourcePolicy().news * 60_000;
 const NEWS_CACHE_VERSION = 'uk-v8-uk-headlines';
 const NEWS_PROXY_FALLBACK = 'https://traderjournal-six.vercel.app/api/news';
 let _newsCache = { key: '', ts: 0, payload: null };
@@ -54,7 +55,7 @@ function loadPersistentNewsCache(context) {
         const raw = localStorage.getItem(getPersistentCacheKey(context));
         if (!raw) return null;
         const payload = JSON.parse(raw);
-        if (!payload || !Array.isArray(payload.items)) return null;
+        if (!payload || !payload.cachedAt || Date.now() - payload.cachedAt >= newsInterval() || !Array.isArray(payload.items)) return null;
         if (payload.degraded || !payload.items.length || payload.items.some((item) => !displayNewsTitle(item))) return null;
         return payload;
     } catch {
@@ -64,7 +65,7 @@ function loadPersistentNewsCache(context) {
 
 function savePersistentNewsCache(context, payload) {
     try {
-        localStorage.setItem(getPersistentCacheKey(context), JSON.stringify(payload));
+        localStorage.setItem(getPersistentCacheKey(context), JSON.stringify({ ...payload, cachedAt: Date.now() }));
     } catch (error) {
         console.warn('[News] local cache skipped:', error);
     }
@@ -191,14 +192,14 @@ async function fetchDashboardNews(force = false) {
     const newsContext = getLastTradeDayNewsContext();
     const tickers = newsContext.tickers;
     const cacheKey = getPersistentCacheKey(newsContext);
-    if (!force && _newsCache.payload && _newsCache.key === cacheKey && Date.now() - _newsCache.ts < CLIENT_CACHE_TTL_MS) {
+    if (!force && _newsCache.payload && _newsCache.key === cacheKey && Date.now() - _newsCache.ts < newsInterval()) {
         return _newsCache.payload;
     }
 
     if (!force) {
         const cached = loadPersistentNewsCache(newsContext);
         if (cached) {
-            _newsCache = { key: cacheKey, ts: Date.now(), payload: cached };
+            _newsCache = { key: cacheKey, ts: cached.cachedAt, payload: cached };
             return cached;
         }
     }
@@ -209,6 +210,7 @@ async function fetchDashboardNews(force = false) {
         qs.set('fromTs', String(newsContext.fromTs));
         qs.set('toTs', String(newsContext.toTs));
     }
+    if (force || resourcePolicy().autoAI) qs.set('ai', '1');
     const requestPath = `/api/news?${qs.toString()}`;
     const isLocalHost = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
     if (isLocalHost) {
@@ -233,7 +235,7 @@ async function fetchDashboardNews(force = false) {
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data?.message || `News API error ${response.status}`);
 
-    const translated = await translateNewsPayload(data);
+    const translated = await translateNewsPayload(data, force || resourcePolicy().autoAI);
     _newsCache = { key: cacheKey, ts: Date.now(), payload: translated };
     // A temporary AI credential/provider failure must be retried on a later
     // visit, not stored as an empty feed across page reloads.
@@ -255,11 +257,12 @@ async function attachMachineUkrainianTitles(items) {
     }
 }
 
-async function translateNewsPayload(payload) {
+async function translateNewsPayload(payload, allowAI = true) {
     const items = Array.isArray(payload?.items) ? payload.items.slice(0, 24) : [];
     if (!items.length) return payload;
     const prepared = await attachMachineUkrainianTitles(items);
     if (prepared.every((item) => cleanNewsDisplayTitle(item?.titleUk))) return { ...payload, items: prepared };
+    if (!allowAI) return { ...payload, items: prepared };
     if (payload?.translation?.ok === false) {
         const reason = String(payload.translation.reason || 'unknown reason');
         console.info('[News] server translation unavailable; feed continues in background mode:', reason);

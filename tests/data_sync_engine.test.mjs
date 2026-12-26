@@ -105,6 +105,39 @@ test('an idle sync waits five minutes instead of polling continuously', async ()
     engine.stop();
 });
 
+test('hidden tabs skip idle reads but still process explicit activity, offline drafts do not spin', async () => {
+    let next, delay, pulls = 0;
+    let online = true;
+    const engine = createDataSyncEngine({
+        visible: () => false, online: () => online,
+        store: {
+            readSyncMetadata: async () => ({ epoch: 1, cursor: 0, initialized: true }),
+            listDataOperations: async () => online ? [] : [{ status: 'pending' }],
+            applyRemoteChanges: async () => ({ changed: [] }),
+        },
+        transport: { pull: async () => { pulls++; return { epoch: 1, cursor: 0, changes: [] }; } },
+        lock: async (_user, run) => run(),
+        schedule: (cb, ms) => { next = cb; delay = ms; return 1; },
+        cancel() {},
+    });
+    engine.start('owner');
+    await engine.sync();
+    next();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(pulls, 1);
+    assert.equal(delay, 300000);
+    engine.notify();
+    assert.equal(delay, 100);
+    next();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(pulls, 2);
+    online = false;
+    await engine.sync();
+    assert.equal(delay, 300000);
+    assert.equal(pulls, 2);
+    engine.stop();
+});
+
 test('quota limits preserve edits and pause automatic retries while allowing a manual retry', async () => {
     for (const error of [
         { message:'Service for this project is restricted: exceed_db_size_quota' },

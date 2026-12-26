@@ -9,7 +9,7 @@ test('startup loads core months and light dashboard feeds while keeping heavy an
         readFile(new URL('../js/realtime_sync.js', import.meta.url), 'utf8'),
         readFile(new URL('../js/ui.js', import.meta.url), 'utf8'),
     ]);
-    const initializeBody = storage.slice(storage.indexOf('export async function initializeApp()'));
+    const initializeBody = storage.slice(storage.indexOf('export async function initializeApp('));
     assert.doesNotMatch(initializeBody, /await loadTradeDays\(nick, viewedUserId\)/);
     assert.doesNotMatch(initializeBody, /window\.loadImages\(\)/);
     assert.doesNotMatch(initializeBody, /loadScreenshotRegistry/);

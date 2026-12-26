@@ -1,5 +1,6 @@
 // === js/admin.js ===
 import { supabase, SUPABASE_URL } from './supabase.js';
+import { renderResources } from './admin_resources.js';
 import { state } from './state.js';
 import { copyTextToClipboard, showToast } from './utils.js';
 import { loadTeams } from './teams.js';
@@ -14,6 +15,7 @@ let serviceBotSecretInMemory = '';
 const SERVICE_BOT_DATA_ENDPOINTS = ['snapshot', 'summary', 'tickers', 'orders', 'locates'];
 
 export async function renderAdminPanel() {
+    void renderResources();
     const container = document.getElementById('admin-users-list');
     if (state.myRole === 'admin') {
         void renderNextSessionBacktest();

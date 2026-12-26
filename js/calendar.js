@@ -513,7 +513,6 @@ function fillSelectedDateUI(dateStr) {
     if (window.renderChecklistDisplay) window.renderChecklistDisplay();
     if (window.renderSidebarSliders) window.renderSidebarSliders();
     if (window.renderAIAdviceUI) window.renderAIAdviceUI();
-    if (window.renderAssignedScreens) window.renderAssignedScreens();
     
     let viewScreens = document.getElementById('view-screens');
     if (viewScreens && viewScreens.classList.contains('active') && window.loadImages) {

@@ -1,3 +1,4 @@
+import { currentSheetStatus } from '../lib/sheet_schedule.js';
 import { getGoogleAccessToken, supabaseRest, supabaseRestAll, verifySupabaseUser } from '../lib/google_sheet_sync.js';
 import { migrateLegacyClassificationMapping } from '../js/sheet_auto_mapping.js';
 import { resolveSourceConnection, saveVerifiedConnection, sourceProfile, sourceAccessError, canBootstrapSharedTraderSheet } from '../lib/source_access.js';
@@ -17,7 +18,10 @@ export default async function handler(req, res) {
             const rows = await supabaseRestAll(
                 `google_sheet_sync_configs?user_id=eq.${encodeURIComponent(user.id)}&select=*&order=updated_at.desc`,
             );
-            return sendJson(res, 200, { ok: true, configs: rows || [] });
+            const managed = await supabaseRest(
+                `integration_connections?kind=eq.sheets&user_id=eq.${encodeURIComponent(user.id)}&select=kind,user_id,resource_id,scope,enabled,last_sync_at,last_error`,
+            ).catch(() => []);
+            return sendJson(res, 200, { ok: true, configs: (rows || []).map(row => currentSheetStatus(row, managed || [])) });
         }
 
         if (req.method !== 'POST') {

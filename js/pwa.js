@@ -17,7 +17,6 @@ export function initPwa() {
         navigator.serviceWorker.addEventListener('controllerchange', () => cacheLoadedAssets());
         const register = () => navigator.serviceWorker.register('/sw.js', { scope: '/', updateViaCache: 'none' })
             .then(async (registration) => {
-                await registration.update();
                 // Initial scripts predate worker installation, so fetch interception
                 // alone cannot make the first successful visit available offline.
                 cacheLoadedAssets(registration.active);

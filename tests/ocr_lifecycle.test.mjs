@@ -21,7 +21,7 @@ function harness({ recognize, saved = 'MSFT' } = {}) {
         Image: class { naturalWidth = 1920; naturalHeight = 1080; set src(_value) { this.onload(); } },
         getStorageUrl: async () => 'https://test.invalid/shot.png',
         createTickerOCRWorker: async () => { workers++; return worker; },
-        saveToLocal: async () => { commits++; },
+        saveSettings: async () => { commits++; },
         findScreenshotDate: () => '2026-10-13', taggedTickersForPath: () => [],
         normalizeTicker: value => value, TICKER_GARBAGE: new Set(), updateBadgeUI() {},
         isOCRSourceUsable: () => true, unavailableOCRSources: new Set(),
@@ -41,6 +41,12 @@ test('a scan reuses one worker across variants and terminates it after saving', 
     await h.run('shot', true);
     assert.equal(h.state.appData.tickers.shot, 'AAPL');
     assert.deepEqual(h.counts(), { terminated: 1, commits: 1, workers: 1 });
+});
+
+test('a rescan that finds the same ticker does not write settings again', async () => {
+    const h = harness({ saved: 'AAPL' });
+    await h.run('shot', true);
+    assert.deepEqual(h.counts(), { terminated: 1, commits: 0, workers: 1 });
 });
 
 test('an OCR failure preserves a saved ticker and terminates its worker', async () => {

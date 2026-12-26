@@ -35,6 +35,8 @@
     overflow: hidden;
 }
 
+#auth-startup-retry[hidden] { display: none; }
+
 /* Subtle accent glow at top */
 .auth-card::before {
     content: '';

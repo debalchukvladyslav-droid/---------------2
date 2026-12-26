@@ -69,11 +69,26 @@ export default async function handler(req, res) {
         const body = typeof req.body === 'string' ? JSON.parse(req.body || '{}') : req.body || {};
         if (action === 'screenshot' && req.method === 'GET') {
             const row = await authorizedDriveScreenshot(String(req.query?.path || ''), req.headers.authorization);
-            const { response, metadata } = await driveScreenshotResponse(row);
+            const preview = req.query?.preview === '1';
+            const { response, metadata } = await driveScreenshotResponse(row, { preview });
             res.status(200).setHeader('Content-Type', metadata.mimeType);
             res.setHeader('Cache-Control', 'private, max-age=86400');
             res.setHeader('Vary', 'Authorization');
             res.setHeader('X-Content-Type-Options', 'nosniff');
+            if (preview) {
+                const input = Buffer.from(await response.arrayBuffer());
+                try {
+                    const {default: sharp} = await import('sharp');
+                    const mini = await sharp(input, { limitInputPixels: 32_000_000 })
+                        .rotate().resize({ width: 480, height: 340, fit: 'inside', withoutEnlargement: true })
+                        .webp({ quality: 78, effort: 2 }).toBuffer();
+                    if (mini.length < input.length) {
+                        res.setHeader('Content-Type', 'image/webp');
+                        return res.end(mini);
+                    }
+                } catch { /* Unsupported input. Original remains usable. */ }
+                return res.end(input);
+            }
             await pipeline(Readable.fromWeb(response.body), res);
             return;
         }
@@ -100,7 +115,7 @@ export default async function handler(req, res) {
         }
         if (action === 'sync' && req.method === 'POST') {
             if (!body.force && Date.now()-Date.parse(connection.last_sync_at||'')<5*60*1000) {
-                return sendJson(res,200,{ok:true,cached:true,copied:0});
+                return sendJson(res,200,{ok:true,cached:true,copied:0,revision:connection.last_revision || null});
             }
             const result = await runDriveSourceSync(connection, { deadline: Date.now() + 45000 });
             await supabaseRest(`integration_connections?id=eq.${encodeURIComponent(connection.id)}`, {method:'PATCH',

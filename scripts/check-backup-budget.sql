@@ -2,6 +2,9 @@
 -- Check logical row bytes before a scheduled full dump. No user data is returned.
 -- This is a source-size ceiling, not a measurement of the provider's billed egress.
 begin;
+-- Use the same existing role as pg_dump --role=postgres. The temporary
+-- Supabase CLI login by itself cannot inspect the auth schema. No GRANTs.
+set local role postgres;
 create function pg_temp.check_backup_budget(p_limit bigint)
 returns jsonb language plpgsql as $$
 declare item record; bytes bigint; total bigint:=0;

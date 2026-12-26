@@ -284,11 +284,14 @@ async function pollMentorReviewRequests() {
     }
 }
 
+let notificationsBound = false;
 export function initNotifications() {
     const bell = document.getElementById('notif-bell-btn');
     const panel = document.getElementById('notif-dropdown');
     const backdrop = document.getElementById('notif-dropdown-backdrop');
 
+    if (!bell || !panel || notificationsBound) return;
+    notificationsBound = true;
     window.markNotifRead = (id) => {
         markOneRead(id);
     };
@@ -325,6 +328,7 @@ export function initNotifications() {
     void pollMentorReviewRequests();
 
     setInterval(() => {
+        if (document.hidden || !state.myUserId) return;
         scanJournalForNotifications();
         void pollMentorReviewRequests();
     }, 120000);

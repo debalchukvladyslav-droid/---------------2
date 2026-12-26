@@ -1,5 +1,5 @@
 const DATA_SYNC_PROTOCOL = 2;
-const CACHE = `strum-shell-v10-data-${DATA_SYNC_PROTOCOL}`;
+const CACHE = `strum-shell-v11-data-${DATA_SYNC_PROTOCOL}`;
 const SHELL = ['/', '/index.html', '/manifest.webmanifest', '/icons/strum-icon.svg', '/css/1_tokens.css', '/css/2_base.css', '/css/10_mobile.css', '/css/24_phase6.css'];
 
 function isCdnScript(url) {
@@ -29,7 +29,7 @@ self.addEventListener('message', (event) => {
     event.waitUntil(caches.open(CACHE).then((cache) => Promise.allSettled(urls.map(async (url) => {
         const key = assetCacheKey(url);
         if (await cache.match(key)) return;
-        const response = await fetch(url.href, { cache: 'no-cache', credentials: 'same-origin' });
+        const response = await fetch(url.href, { cache: 'force-cache', credentials: 'same-origin' });
         if (response.ok) await cache.put(key, response);
     }))));
 });
@@ -39,7 +39,7 @@ self.addEventListener('install', (event) => {
 });
 
 self.addEventListener('activate', (event) => {
-    event.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((key) => key !== CACHE).map((key) => caches.delete(key))))
+    event.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((key) => key.startsWith('strum-shell-') && key !== CACHE).map((key) => caches.delete(key))))
         .then(() => self.clients.claim())
         .then(() => self.clients.matchAll({ type: 'window' }))
         .then((clients) => clients.forEach((client) => client.postMessage({ type: 'strum:data-protocol', version: DATA_SYNC_PROTOCOL }))));
@@ -61,6 +61,17 @@ self.addEventListener('fetch', (event) => {
         return;
     }
 
+    // A content hash pins these bytes. Only new releases need a request.
+    if (/^\/css\/journal-[a-f0-9]{20}\.css$/.test(url.pathname)) {
+        event.respondWith(caches.open(CACHE).then(async cache => {
+            const hit = await cache.match(request);
+            if (hit) return hit;
+            const response = await fetch(request);
+            if (response.ok) await cache.put(request, response.clone()).catch(() => {});
+            return response;
+        }));
+        return;
+    }
     const isPartial = url.pathname.startsWith('/partials/');
     if (request.destination === 'script' || request.destination === 'style' || isPartial) {
         // Fragments are static. Ignore old timestamp/version query strings when
