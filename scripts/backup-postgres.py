@@ -52,6 +52,24 @@ def verify(root):
     print("Verified", sum(len(t["rows"]) for t in manifest["tables"].values()), "incremental rows")
 
 
+def emit_copy(root):
+    # Intended for psql between the dump's data and post-data sections.
+    verify_manifest = json.loads((root / "tables.json").read_text())
+    import re
+    for table in TABLES:
+        info = verify_manifest["tables"][table]
+        columns = info["columns"]
+        if not re.fullmatch(r'"[a-zA-Z0-9_]+"(?:,"[a-zA-Z0-9_]+")*', columns):
+            raise ValueError("Invalid column list")
+        rows_from(root, table, info)
+        out = sys.stdout.buffer
+        out.write(f"COPY {table} ({columns}) FROM stdin;\n".encode())
+        with (root / (table + ".copy")).open("rb") as f:
+            for line in f:
+                out.write(line)
+        out.write(b"\\.\n")
+
+
 def capture(cur, table, key, previous, remaining):
     import io
     # PostgreSQL text COPY escapes embedded newlines. One line is always one row.
@@ -125,10 +143,8 @@ def backup():
                 remaining -= cur.fetchone()[0]
             if remaining < 0:
                 raise ValueError("Database base dump over budget")
-            for table, key in TABLES.items():
-                entry, logical = capture(cur, table, key, previous, remaining)
-                remaining -= logical
-                manifest["tables"][table] = entry
+            # Supabase CLI login credentials are short-lived. Authenticate the
+            # second session before streaming large COPY payloads.
             # Keep the exporting transaction alive through the dump.
             subprocess.run(["docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}",
                             "-e", "PGHOST", "-e", "PGPORT", "-e", "PGUSER", "-e", "PGPASSWORD",
@@ -138,6 +154,10 @@ def backup():
                             "--format=custom", "--compress=6", "--file=/backup/database.dump",
                             "--schema=public", "--schema=auth", "--schema=storage", "--schema=data_recovery",
                             *["--exclude-table-data=" + t for t in excluded]], check=True)
+            for table, key in TABLES.items():
+                entry, logical = capture(cur, table, key, previous, remaining)
+                remaining -= logical
+                manifest["tables"][table] = entry
     (ROOT / "tables.json").write_text(json.dumps(manifest, separators=(",", ":")))
     verify(ROOT)
 
@@ -145,6 +165,8 @@ def backup():
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--verify":
         verify(pathlib.Path(sys.argv[2]))
+    elif len(sys.argv) == 3 and sys.argv[1] == "--emit-copy":
+        emit_copy(pathlib.Path(sys.argv[2]))
     elif len(sys.argv) == 2 and sys.argv[1] == "--backup":
         try:
             backup()
