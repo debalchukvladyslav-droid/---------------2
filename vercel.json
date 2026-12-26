@@ -1,4 +1,6 @@
 {
+  "buildCommand": "node scripts/journal-styles.mjs --public-site",
+  "outputDirectory": "public",
   "crons": [
     {
       "path": "/api/cron/sync-google-sheets",

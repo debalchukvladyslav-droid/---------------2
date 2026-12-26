@@ -19,3 +19,17 @@ export async function styleAssets() {
     if (!result) throw new Error('No journal styles found');
     return new Map([['index.html', result.html], [result.filename, result.css]]);
 }
+
+
+// Produce the same hashed CSS on every GitHub deployment. Serverless functions
+// are built by Vercel separately. Do not publish maintenance scripts or fixtures.
+export async function buildPublicSite(directory) {
+    const { cp, mkdir, writeFile } = await import('node:fs/promises');
+    const { join } = await import('node:path');
+    await mkdir(directory, { recursive: true });
+    const paths = ['css', 'js', 'lib', 'icons', 'partials', 'vendor', 'favicon.ico', 'lw-charts.js',
+        'style.css', 'manifest.webmanifest', 'sw.js', 'robots.txt'];
+    await Promise.all(paths.map(path => cp(path, join(directory, path), { recursive: true })));
+    for (const [name, bytes] of await styleAssets()) await writeFile(join(directory, name), bytes);
+}
+if (process.argv.includes('--public-site')) await buildPublicSite('public');
